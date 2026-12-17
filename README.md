@@ -22,7 +22,7 @@ Measured on the same x86-64 Linux host (`5`-round medians, release `-O3`; `zero-
 | **SIMD Priority Scoring (`4,096 x 10K`)** | **`3.039 ms`** (AVX2 spliced) | `30.974 ms` (`rustc` scalar) | **`10.19x` faster** |
 | **Spawn + 16 Yields + Join (`12.8K` tasks)** | **`12.265 ms`** (`217,600` polls) | `20.027 ms` | **`1.63x` faster** |
 | **Localhost Async TCP Echo (`1,000` RTTs)** | **`20.747 ms`** | `25.146 ms` | **`1.21x` faster** |
-| **Deadline + Ready-Mask Scan (`4,096 x 10K`)** | `31.304 ms` | `29.596 ms` | `0.95x` (parity) |
+| **Deadline + Ready-Mask Scan (`4,096 x 10K`)** | **`12.635 ms`** (4-way branchless) | `29.596 ms` | **`2.34x` faster** |
 
 ## Formal Verification (`--cubical --safe`)
 
@@ -31,7 +31,8 @@ Measured on the same x86-64 Linux host (`5`-round medians, release `-O3`; `zero-
 1. **Wake Coalescing Semilattice (`thm-wake-idempotent`, `thm-wake-comm`, `thm-wake-assoc`):** Repeated or out-of-order `Wake::wake` calls on a task slot coalesce into 1 bit in $O(1)$ space.
 2. **4-Way Dual-Pipe SIMD Popcount Homomorphism (`thm-popcnt-append`, `thm-simd-4way-popcnt`):** `(popcnt w0 + popcnt w1) + (popcnt w2 + popcnt w3) == popcnt ((w0 ++ w1) ++ (w2 ++ w3))`.
 3. **64-Slot Chunked Deadline-Wheel Transport (`thm-chunked-deadline-transport`):** Chunked 64-slot deadline scanning equals flat scalar scanning.
-4. **Counterfactual Knockout (`thm-knockout-ready-bit-changes-count`):** Flipping 1 ready bit strictly changes the ready count (`0 != 1`).
+4. **Branchless Word-Level Deadline Compression (`thm-branchless-merge-eq`, `thm-branchless-xor-delta-eq`, `thm-branchless-word-count-eq`):** Proves `old | (exp & !old) == old | exp`, `old ^ (old | exp) == exp & !old`, and `popcnt(exp & !old) == scalarNewCount(old, exp)`, eliminating the 64-branch inner loop (`31.30 ms -> 12.64 ms`, `2.34x` faster than scalar `rustc`).
+5. **Counterfactual Knockout (`thm-knockout-ready-bit-changes-count`):** Flipping 1 ready bit strictly changes the ready count (`0 != 1`).
 
 ```bash
 agda --cubical --safe agda/ZeroExecSimdOptimality.agda

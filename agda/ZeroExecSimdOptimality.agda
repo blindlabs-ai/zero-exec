@@ -175,3 +175,60 @@ zero-neq-suc n p = subst isZero p (record {})
 thm-knockout-ready-bit-changes-count :
   Path Nat (popcnt (false :: false :: [])) (popcnt (false :: true :: [])) -> Empty
 thm-knockout-ready-bit-changes-count p = zero-neq-suc zero p
+
+-- 5. Branchless Word-Level Deadline Compression Theorems:
+-- Eliminates the 64-branch inner loop (`if (old & bit) == 0`) by computing
+-- `newly = exp & !old`, `merged = old | exp`, `delta = popcnt(newly)`.
+andB : Bool -> Bool -> Bool
+andB true  b = b
+andB false _ = false
+
+notB : Bool -> Bool
+notB true  = false
+notB false = true
+
+thm-branchless-merge-eq : (old exp : Bool)
+  -> Path Bool (orB old (andB exp (notB old))) (orB old exp)
+thm-branchless-merge-eq false false = refl
+thm-branchless-merge-eq false true  = refl
+thm-branchless-merge-eq true  false = refl
+thm-branchless-merge-eq true  true  = refl
+
+thm-branchless-xor-delta-eq : (old exp : Bool)
+  -> Path Bool (xorB old (orB old exp)) (andB exp (notB old))
+thm-branchless-xor-delta-eq false false = refl
+thm-branchless-xor-delta-eq false true  = refl
+thm-branchless-xor-delta-eq true  false = refl
+thm-branchless-xor-delta-eq true  true  = refl
+
+scalarNewBit : Bool -> Bool -> Nat
+scalarNewBit true  _     = zero
+scalarNewBit false false = zero
+scalarNewBit false true  = suc zero
+
+thm-branchless-new-bit-eq : (old exp : Bool)
+  -> Path Nat (b2n (andB exp (notB old))) (scalarNewBit old exp)
+thm-branchless-new-bit-eq false false = refl
+thm-branchless-new-bit-eq false true  = refl
+thm-branchless-new-bit-eq true  false = refl
+thm-branchless-new-bit-eq true  true  = refl
+
+zipAndNot : List Bool -> List Bool -> List Bool
+zipAndNot []        _         = []
+zipAndNot _         []        = []
+zipAndNot (o :: os) (e :: es) = andB e (notB o) :: zipAndNot os es
+
+scalarNewCount : List Bool -> List Bool -> Nat
+scalarNewCount []        _         = zero
+scalarNewCount _         []        = zero
+scalarNewCount (o :: os) (e :: es) = scalarNewBit o e +N scalarNewCount os es
+
+thm-branchless-word-count-eq : (olds exps : List Bool)
+  -> Path Nat (popcnt (zipAndNot olds exps)) (scalarNewCount olds exps)
+thm-branchless-word-count-eq []        _         = refl
+thm-branchless-word-count-eq (_ :: _)  []        = refl
+thm-branchless-word-count-eq (o :: os) (e :: es) =
+  subst (\ r -> Path Nat (b2n (andB e (notB o)) +N popcnt (zipAndNot os es))
+                         (r +N scalarNewCount os es))
+        (thm-branchless-new-bit-eq o e)
+        (cong (\ r -> b2n (andB e (notB o)) +N r) (thm-branchless-word-count-eq os es))
