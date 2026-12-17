@@ -1,0 +1,7 @@
+[package]
+name = "zero-exec"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency, #![forbid(unsafe_code)] SIMD-accelerated sync/async Rust Futures executor designed for the zero compiler"
+
+[dependencies]

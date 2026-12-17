@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" role="img" aria-label="zero-exec vs tokio 1.54.1 head-to-head benchmarks">
+  <defs>
+    <style>
+      .bg { fill: #070b14; }
+      .card { fill: #0d1322; stroke: #1e293b; stroke-width: 1.5; }
+      .inner { fill: #090e1a; stroke: #162033; stroke-width: 1; }
+      .kicker { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; letter-spacing: 1.1px; }
+      .title { font: 700 20px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif; fill: #f8fafc; }
+      .sub { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; }
+      .stat { font: 700 22px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #10b981; }
+      .stat-cyan { font: 700 22px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #38bdf8; }
+      .lbl { font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #e2e8f0; }
+      .lbl-dim { font: 500 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; }
+      .val-win { font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #10b981; }
+      .val-dim { font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; }
+      .foot { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; }
+      .track { fill: #151e31; }
+      .bar-win { fill: #10b981; }
+      .bar-cyan { fill: #38bdf8; }
+      .bar-ref { fill: #f43f5e; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="920" height="430" rx="16"/>
+  <text x="28" y="34" class="kicker">ZERO-EXEC VS TOKIO 1.54.1  |  5-ROUND MEDIAN  |  RELEASE -O3 (ZERO CLI)</text>
+  <text x="28" y="60" class="title">Zero-Dependency SIMD Futures Executor Benchmarks</text>
+
+  <!-- Card 1: SIMD Priority Scoring -->
+  <g transform="translate(28, 82)">
+    <rect class="card" width="420" height="154" rx="12"/>
+    <text x="20" y="30" class="kicker">SIMD PRIORITY SCORING (4096 x 10K)</text>
+    <text x="400" y="32" text-anchor="end" class="stat">10.19x</text>
+    <rect class="inner" x="16" y="44" width="388" height="78" rx="8"/>
+    <text x="30" y="72" class="lbl">zero-exec</text>
+    <rect class="track" x="128" y="60" width="184" height="14" rx="7"/>
+    <rect class="bar-win" x="128" y="60" width="18" height="14" rx="7"/>
+    <text x="392" y="72" text-anchor="end" class="val-win">3.04 ms</text>
+    <text x="30" y="104" class="lbl-dim">rustc scalar</text>
+    <rect class="track" x="128" y="92" width="184" height="14" rx="7"/>
+    <rect class="bar-ref" x="128" y="92" width="184" height="14" rx="7"/>
+    <text x="392" y="104" text-anchor="end" class="val-dim">30.97 ms</text>
+    <text x="20" y="142" class="foot">Lower is faster  |  Z3-verified AVX2 spliced by zero</text>
+  </g>
+
+  <!-- Card 2: Cold Clean Build -->
+  <g transform="translate(472, 82)">
+    <rect class="card" width="420" height="154" rx="12"/>
+    <text x="20" y="30" class="kicker">COLD CLEAN BUILD (RELEASE)</text>
+    <text x="400" y="32" text-anchor="end" class="stat-cyan">5.47x</text>
+    <rect class="inner" x="16" y="44" width="388" height="78" rx="8"/>
+    <text x="30" y="72" class="lbl">zero-exec</text>
+    <rect class="track" x="128" y="60" width="184" height="14" rx="7"/>
+    <rect class="bar-cyan" x="128" y="60" width="34" height="14" rx="7"/>
+    <text x="392" y="72" text-anchor="end" class="val-win">0.89 s</text>
+    <text x="30" y="104" class="lbl-dim">tokio 1.54</text>
+    <rect class="track" x="128" y="92" width="184" height="14" rx="7"/>
+    <rect class="bar-ref" x="128" y="92" width="184" height="14" rx="7"/>
+    <text x="392" y="104" text-anchor="end" class="val-dim">4.88 s</text>
+    <text x="20" y="142" class="foot">0 external crates (462 KB stripped) vs 9 crates (652 KB)</text>
+  </g>
+
+  <!-- Card 3: Spawn + Cooperative Yield + Join -->
+  <g transform="translate(28, 254)">
+    <rect class="card" width="420" height="154" rx="12"/>
+    <text x="20" y="30" class="kicker">SPAWN + 16 YIELDS + JOIN (12.8K TASKS)</text>
+    <text x="400" y="32" text-anchor="end" class="stat">1.63x</text>
+    <rect class="inner" x="16" y="44" width="388" height="78" rx="8"/>
+    <text x="30" y="72" class="lbl">zero-exec</text>
+    <rect class="track" x="128" y="60" width="184" height="14" rx="7"/>
+    <rect class="bar-win" x="128" y="60" width="113" height="14" rx="7"/>
+    <text x="392" y="72" text-anchor="end" class="val-win">12.27 ms</text>
+    <text x="30" y="104" class="lbl-dim">tokio 1.54</text>
+    <rect class="track" x="128" y="92" width="184" height="14" rx="7"/>
+    <rect class="bar-ref" x="128" y="92" width="184" height="14" rx="7"/>
+    <text x="392" y="104" text-anchor="end" class="val-dim">20.03 ms</text>
+    <text x="20" y="142" class="foot">O(1) 64-bit AtomicU64 ready bitmask  |  217,600 polls</text>
+  </g>
+
+  <!-- Card 4: Localhost Async TCP Echo -->
+  <g transform="translate(472, 254)">
+    <rect class="card" width="420" height="154" rx="12"/>
+    <text x="20" y="30" class="kicker">ASYNC TCP ECHO (1,000 ROUND-TRIPS)</text>
+    <text x="400" y="32" text-anchor="end" class="stat-cyan">1.21x</text>
+    <rect class="inner" x="16" y="44" width="388" height="78" rx="8"/>
+    <text x="30" y="72" class="lbl">zero-exec</text>
+    <rect class="track" x="128" y="60" width="184" height="14" rx="7"/>
+    <rect class="bar-cyan" x="128" y="60" width="152" height="14" rx="7"/>
+    <text x="392" y="72" text-anchor="end" class="val-win">20.75 ms</text>
+    <text x="30" y="104" class="lbl-dim">tokio 1.54</text>
+    <rect class="track" x="128" y="92" width="184" height="14" rx="7"/>
+    <rect class="bar-ref" x="128" y="92" width="184" height="14" rx="7"/>
+    <text x="392" y="104" text-anchor="end" class="val-dim">25.15 ms</text>
+    <text x="20" y="142" class="foot">std::net non-blocking Future  |  #![forbid(unsafe_code)]</text>
+  </g>
+</svg>
