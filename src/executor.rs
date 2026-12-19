@@ -1,56 +1,187 @@
 #![forbid(unsafe_code)]
-//! Zero-dependency, `#![forbid(unsafe_code)]` custom `std::future::Future` executor
-//! backed by a 64-bit `AtomicU64` ready-bitmask and contiguous deadline wheel.
+//! Pure-safe-Rust `std::future::Future` executor backed by:
+//! - O(1) intrusive free-list task slab (`free_count + active == capacity`),
+//! - 64-bit `AtomicU64` coalesced ready bitmask with `swap(0, AcqRel)` word draining,
+//! - Generation-tagged `SlotWaker` and `epoll` tokens (ABA-free on slot reuse),
+//! - Real Linux `epoll` + `eventfd` readiness reactor with Dekker `SeqCst` wake handshake
+//!   and ceiling-division nearest-deadline timeouts.
 
-use crate::simd_sched::{count_ready_tasks, next_ready_slot, scan_expired_deadlines};
+use crate::simd_sched::{count_ready_tasks, scan_expired_deadlines};
+use crate::sys_epoll::{EpollEvent, EpollFd, EventFd, EPOLLIN};
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-struct ReadyBitSet {
+const FREE_SENTINEL: usize = usize::MAX;
+const MIN_CAPACITY: usize = 64;
+const MAX_CAPACITY: usize = 65536;
+const EPOLL_BATCH: usize = 64;
+
+/// Reserved `epoll_event.u64_data` token for the cross-thread `eventfd` wakeup pipe.
+const WAKE_TOKEN: u64 = u64::MAX;
+/// Reserved `epoll_event.u64_data` token for the root future passed to `Executor::block_on`.
+const ROOT_TOKEN: u64 = u64::MAX - 1;
+
+#[inline]
+fn next_gen(g: u32) -> u32 {
+    let n = g.wrapping_add(1);
+    if n == 0 {
+        1
+    } else {
+        n
+    }
+}
+
+#[inline]
+fn encode_token(gen: u32, slot: usize) -> u64 {
+    ((gen as u64) << 32) | (slot as u64)
+}
+
+#[derive(Clone)]
+struct ActiveReactor {
+    epoll: Arc<EpollFd>,
+    token: std::rc::Rc<Cell<u64>>,
+}
+
+thread_local! {
+    static CURRENT_REACTOR: RefCell<Option<ActiveReactor>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn current_reactor() -> Option<(Arc<EpollFd>, u64)> {
+    CURRENT_REACTOR.with(|cell| {
+        let borrow = cell.borrow();
+        borrow.as_ref().map(|r| (Arc::clone(&r.epoll), r.token.get()))
+    })
+}
+
+struct ReactorGuard {
+    prev: Option<ActiveReactor>,
+}
+
+impl ReactorGuard {
+    fn enter(epoll: &Arc<EpollFd>, initial_token: u64) -> (Self, std::rc::Rc<Cell<u64>>) {
+        let tok = std::rc::Rc::new(Cell::new(initial_token));
+        let active = ActiveReactor {
+            epoll: Arc::clone(epoll),
+            token: std::rc::Rc::clone(&tok),
+        };
+        let prev = CURRENT_REACTOR.with(|cell| cell.borrow_mut().replace(active));
+        (Self { prev }, tok)
+    }
+}
+
+impl Drop for ReactorGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CURRENT_REACTOR.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+struct TokenGuard<'a> {
+    cell: &'a Cell<u64>,
+    prev: u64,
+}
+
+impl<'a> TokenGuard<'a> {
+    #[inline]
+    fn push(cell: &'a Cell<u64>, next: u64) -> Self {
+        let prev = cell.replace(next);
+        Self { cell, prev }
+    }
+}
+
+impl<'a> Drop for TokenGuard<'a> {
+    #[inline]
+    fn drop(&mut self) {
+        self.cell.set(self.prev);
+    }
+}
+
+pub(crate) struct ReadyBitSet {
     words: Vec<AtomicU64>,
-    park_thread: Mutex<Option<Thread>>,
+    slot_waker_gens: Vec<AtomicU32>,
+    root_ready: AtomicBool,
+    parked: AtomicBool,
+    wake_signaled: AtomicBool,
+    epoll: Arc<EpollFd>,
+    wake_fd: EventFd,
     epoch: Instant,
 }
 
 impl ReadyBitSet {
-    fn new(num_words: usize) -> Self {
+    fn new(cap: usize, num_words: usize) -> std::io::Result<Self> {
+        let epoll = Arc::new(EpollFd::new()?);
+        let wake_fd = EventFd::new()?;
+        // Level-triggered EPOLLIN on eventfd guarantees zero lost cross-thread wakes.
+        epoll.add(wake_fd.raw_fd(), EPOLLIN, WAKE_TOKEN)?;
         let mut words = Vec::with_capacity(num_words);
         for _ in 0..num_words {
             words.push(AtomicU64::new(0));
         }
-        Self {
+        let mut slot_waker_gens = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slot_waker_gens.push(AtomicU32::new(0));
+        }
+        Ok(Self {
             words,
-            park_thread: Mutex::new(None),
+            slot_waker_gens,
+            root_ready: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            wake_signaled: AtomicBool::new(false),
+            epoll,
+            wake_fd,
             epoch: Instant::now(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn trigger_wake(&self) {
+        if self.parked.load(Ordering::SeqCst) && !self.wake_signaled.swap(true, Ordering::SeqCst) {
+            let _ = self.wake_fd.wake();
         }
     }
 
     #[inline]
-    fn mark_ready(&self, slot: usize) {
+    fn mark_ready_gen(&self, slot: usize, expected_gen: u32) -> bool {
+        if slot >= self.slot_waker_gens.len() || expected_gen == 0 {
+            return false;
+        }
+        if self.slot_waker_gens[slot].load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
+        let wi = slot >> 6;
+        if wi < self.words.len() {
+            self.words[wi].fetch_or(1u64 << (slot & 63), Ordering::SeqCst);
+            self.trigger_wake();
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn mark_ready_local(&self, slot: usize) {
         let wi = slot >> 6;
         if wi < self.words.len() {
             self.words[wi].fetch_or(1u64 << (slot & 63), Ordering::Release);
-            if let Ok(guard) = self.park_thread.lock() {
-                if let Some(t) = guard.as_ref() {
-                    t.unpark();
-                }
-            }
         }
     }
 
     #[inline]
-    fn clear_ready(&self, slot: usize) {
-        let wi = slot >> 6;
-        if wi < self.words.len() {
-            self.words[wi].fetch_and(!(1u64 << (slot & 63)), Ordering::AcqRel);
+    fn any_ready_seqcst(&self) -> bool {
+        for w in &self.words {
+            if w.load(Ordering::SeqCst) != 0 {
+                return true;
+            }
         }
+        false
     }
 
     fn snapshot(&self, dst: &mut [u64]) {
@@ -65,44 +196,78 @@ impl ReadyBitSet {
     }
 }
 
+/// Lightweight cloneable handle to wake a parked `Executor` from another thread.
+#[derive(Clone)]
+pub(crate) struct WakeHandle {
+    ready: Arc<ReadyBitSet>,
+}
+
+impl WakeHandle {
+    #[inline]
+    pub(crate) fn wake(&self) {
+        self.ready.trigger_wake();
+    }
+}
+
 struct SlotWaker {
     slot: usize,
+    gen: u32,
     ready: Arc<ReadyBitSet>,
 }
 
 impl Wake for SlotWaker {
     fn wake(self: Arc<Self>) {
-        self.ready.mark_ready(self.slot);
+        let _ = self.ready.mark_ready_gen(self.slot, self.gen);
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.ready.mark_ready(self.slot);
+        let _ = self.ready.mark_ready_gen(self.slot, self.gen);
     }
+}
+
+struct RootWake {
+    ready: Arc<ReadyBitSet>,
+}
+
+impl Wake for RootWake {
+    fn wake(self: Arc<Self>) {
+        self.ready.root_ready.store(true, Ordering::SeqCst);
+        self.ready.trigger_wake();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ready.root_ready.store(true, Ordering::SeqCst);
+        self.ready.trigger_wake();
+    }
+}
+
+struct JoinState<T> {
+    done: AtomicBool,
+    result: Mutex<Option<T>>,
+    waiter: Mutex<Option<Waker>>,
 }
 
 /// Handle returned by [`Executor::spawn`] to retrieve a spawned future's output.
 pub struct JoinHandle<T> {
-    done: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<T>>>,
-    waiter: Arc<Mutex<Option<Waker>>>,
+    state: Arc<JoinState<T>>,
 }
 
 impl<T: Send + 'static> Future for JoinHandle<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.done.load(Ordering::Acquire) {
-            if let Ok(mut g) = self.result.lock() {
+        if self.state.done.load(Ordering::Acquire) {
+            if let Ok(mut g) = self.state.result.lock() {
                 if let Some(val) = g.take() {
                     return Poll::Ready(val);
                 }
             }
         }
-        if let Ok(mut wg) = self.waiter.lock() {
+        if let Ok(mut wg) = self.state.waiter.lock() {
             *wg = Some(cx.waker().clone());
         }
-        if self.done.load(Ordering::Acquire) {
-            if let Ok(mut g) = self.result.lock() {
+        if self.state.done.load(Ordering::Acquire) {
+            if let Ok(mut g) = self.state.result.lock() {
                 if let Some(val) = g.take() {
                     return Poll::Ready(val);
                 }
@@ -135,42 +300,91 @@ pub fn yield_now() -> YieldNow {
     YieldNow { yielded: false }
 }
 
-/// Bitmask-indexed, SIMD-accelerated single-owner cooperative/reactor Futures executor.
+/// Bitmask-indexed, `epoll`-backed, O(1) free-list slab single-owner Futures executor.
 pub struct Executor {
     cap: usize,
     ready: Arc<ReadyBitSet>,
     slots: Vec<Option<BoxFuture>>,
+    in_use: Vec<bool>,
+    free_next: Vec<usize>,
+    free_head: usize,
+    free_count: usize,
     wakers: Vec<Waker>,
+    slot_waker_weak: Vec<Weak<SlotWaker>>,
+    slot_waker_gens: Vec<u32>,
+    slot_epoll_gens: Vec<u32>,
     deadlines_ns: Vec<u64>,
+    active_deadlines: usize,
     scratch_words: Vec<u64>,
+    event_buf: Vec<EpollEvent>,
     active: usize,
     cursor_word: usize,
     total_polls: u64,
+    epoll_wait_count: u64,
+    idle_busy_polls: u64,
+    stale_events_dropped: u64,
 }
 
 impl Executor {
     pub fn new(min_capacity: usize) -> Self {
-        let clamped = if min_capacity < 64 { 64 } else if min_capacity > 65536 { 65536 } else { min_capacity };
-        let num_words = clamped.saturating_add(63) / 64;
+        let bounded = if min_capacity < MIN_CAPACITY {
+            MIN_CAPACITY
+        } else if min_capacity > MAX_CAPACITY {
+            MAX_CAPACITY
+        } else {
+            min_capacity
+        };
+        let num_words = bounded.saturating_add(63) / 64;
         let cap = num_words.saturating_mul(64);
-        let ready = Arc::new(ReadyBitSet::new(num_words));
+        let ready = Arc::new(
+            ReadyBitSet::new(cap, num_words).expect("zero-exec failed to initialize epoll/eventfd"),
+        );
+
         let mut slots = Vec::with_capacity(cap);
+        let mut free_next = Vec::with_capacity(cap);
         let mut wakers = Vec::with_capacity(cap);
+        let mut slot_waker_weak = Vec::with_capacity(cap);
         for slot in 0..cap {
             slots.push(None);
-            let sw = Arc::new(SlotWaker { slot, ready: Arc::clone(&ready) });
+            let next = if slot + 1 < cap { slot + 1 } else { FREE_SENTINEL };
+            free_next.push(next);
+            let sw = Arc::new(SlotWaker {
+                slot,
+                gen: 1,
+                ready: Arc::clone(&ready),
+            });
+            slot_waker_weak.push(Arc::downgrade(&sw));
             wakers.push(Waker::from(sw));
         }
+
         Self {
             cap,
             ready,
             slots,
+            in_use: vec![false; cap],
+            free_next,
+            free_head: 0,
+            free_count: cap,
             wakers,
+            slot_waker_weak,
+            slot_waker_gens: vec![1u32; cap],
+            slot_epoll_gens: vec![1u32; cap],
             deadlines_ns: vec![0u64; cap],
+            active_deadlines: 0,
             scratch_words: vec![0u64; num_words],
+            event_buf: vec![EpollEvent::default(); EPOLL_BATCH],
             active: 0,
             cursor_word: 0,
             total_polls: 0,
+            epoll_wait_count: 0,
+            idle_busy_polls: 0,
+            stale_events_dropped: 0,
+        }
+    }
+
+    pub(crate) fn wake_handle(&self) -> WakeHandle {
+        WakeHandle {
+            ready: Arc::clone(&self.ready),
         }
     }
 
@@ -182,8 +396,24 @@ impl Executor {
         self.active
     }
 
+    pub fn free_count(&self) -> usize {
+        self.free_count
+    }
+
     pub fn total_polls(&self) -> u64 {
         self.total_polls
+    }
+
+    pub fn epoll_wait_count(&self) -> u64 {
+        self.epoll_wait_count
+    }
+
+    pub fn idle_busy_polls(&self) -> u64 {
+        self.idle_busy_polls
+    }
+
+    pub fn stale_events_dropped(&self) -> u64 {
+        self.stale_events_dropped
     }
 
     pub fn ready_count(&mut self) -> u64 {
@@ -191,7 +421,7 @@ impl Executor {
         count_ready_tasks(&self.scratch_words)
     }
 
-    /// Spawn a future onto the executor, returning a `JoinHandle<T>`.
+    /// Spawn a future onto the executor in O(1), returning a `JoinHandle<T>`.
     pub fn spawn<F, T>(&mut self, fut: F) -> Result<JoinHandle<T>, &'static str>
     where
         F: Future<Output = T> + Send + 'static,
@@ -200,7 +430,7 @@ impl Executor {
         self.spawn_with_deadline(fut, None)
     }
 
-    /// Spawn a future with an optional relative deadline (in nanoseconds from now).
+    /// Spawn a future with an optional relative deadline in O(1) via the intrusive free list.
     pub fn spawn_with_deadline<F, T>(
         &mut self,
         fut: F,
@@ -210,110 +440,295 @@ impl Executor {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        let slot = self
-            .slots
-            .iter()
-            .position(|s| s.is_none())
-            .ok_or("zero-exec executor capacity exhausted")?;
+        let slot = self.alloc_slot().ok_or("zero-exec executor capacity exhausted")?;
 
-        let done = Arc::new(AtomicBool::new(false));
-        let result = Arc::new(Mutex::new(None));
-        let waiter: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
-
-        let done_c = Arc::clone(&done);
-        let result_c = Arc::clone(&result);
-        let waiter_c = Arc::clone(&waiter);
+        let state = Arc::new(JoinState {
+            done: AtomicBool::new(false),
+            result: Mutex::new(None),
+            waiter: Mutex::new(None),
+        });
+        let state_c = Arc::clone(&state);
 
         let wrapped: BoxFuture = Box::pin(async move {
             let val = fut.await;
-            if let Ok(mut g) = result_c.lock() {
+            if let Ok(mut g) = state_c.result.lock() {
                 *g = Some(val);
             }
-            done_c.store(true, Ordering::Release);
-            if let Ok(mut wg) = waiter_c.lock() {
-                if let Some(w) = wg.take() {
-                    w.wake();
-                }
+            state_c.done.store(true, Ordering::Release);
+            let maybe_w = state_c.waiter.lock().ok().and_then(|mut wg| wg.take());
+            if let Some(w) = maybe_w {
+                w.wake();
             }
         });
 
-        if let Some(slot_ref) = self.slots.get_mut(slot) {
-            *slot_ref = Some(wrapped);
+        self.slots[slot] = Some(wrapped);
+        match deadline_after {
+            Some(d) => {
+                let raw = self.ready.now_ns().saturating_add(d.as_nanos() as u64);
+                self.deadlines_ns[slot] = if raw == 0 { 1 } else { raw };
+                self.active_deadlines = self.active_deadlines.saturating_add(1);
+            }
+            None => {
+                self.deadlines_ns[slot] = 0;
+            }
         }
-        if let Some(dl_ref) = self.deadlines_ns.get_mut(slot) {
-            *dl_ref = match deadline_after {
-                Some(d) => self.ready.now_ns().saturating_add(d.as_nanos() as u64).max(1),
-                None => 0,
-            };
-        }
-        self.active = self.active.saturating_add(1);
-        self.ready.mark_ready(slot);
+        let gen = self.slot_waker_gens[slot];
+        self.ready.slot_waker_gens[slot].store(gen, Ordering::Release);
+        self.ready.mark_ready_local(slot);
 
-        Ok(JoinHandle { done, result, waiter })
+        Ok(JoinHandle { state })
+    }
+
+    /// Spawn a pre-boxed unit future (used internally by `ShardedExecutor`).
+    pub(crate) fn spawn_boxed(&mut self, fut: BoxFuture) -> Result<(), &'static str> {
+        let slot = self.alloc_slot().ok_or("zero-exec executor capacity exhausted")?;
+        self.slots[slot] = Some(fut);
+        self.deadlines_ns[slot] = 0;
+        let gen = self.slot_waker_gens[slot];
+        self.ready.slot_waker_gens[slot].store(gen, Ordering::Release);
+        self.ready.mark_ready_local(slot);
+        Ok(())
+    }
+
+    #[inline]
+    fn alloc_slot(&mut self) -> Option<usize> {
+        if self.free_head == FREE_SENTINEL {
+            return None;
+        }
+        let slot = self.free_head;
+        debug_assert!(slot < self.cap && !self.in_use[slot]);
+        self.free_head = self.free_next[slot];
+        self.free_next[slot] = FREE_SENTINEL;
+        self.in_use[slot] = true;
+        self.free_count -= 1;
+        self.active += 1;
+        Some(slot)
+    }
+
+    #[inline]
+    fn free_slot(&mut self, slot: usize) {
+        debug_assert!(slot < self.cap && self.in_use[slot]);
+        self.in_use[slot] = false;
+        if self.deadlines_ns[slot] != 0 {
+            self.deadlines_ns[slot] = 0;
+            self.active_deadlines = self.active_deadlines.saturating_sub(1);
+        }
+        // Always advance epoll generation so stale fd events cannot alias the next task.
+        self.slot_epoll_gens[slot] = next_gen(self.slot_epoll_gens[slot]);
+        // Invalidate stale cloned SlotWakers only when an external clone actually exists.
+        if self.slot_waker_weak[slot].strong_count() > 1 {
+            let ng = next_gen(self.slot_waker_gens[slot]);
+            self.slot_waker_gens[slot] = ng;
+            let sw = Arc::new(SlotWaker {
+                slot,
+                gen: ng,
+                ready: Arc::clone(&self.ready),
+            });
+            self.slot_waker_weak[slot] = Arc::downgrade(&sw);
+            self.wakers[slot] = Waker::from(sw);
+        }
+        self.ready.slot_waker_gens[slot].store(0, Ordering::Release);
+        self.free_next[slot] = self.free_head;
+        self.free_head = slot;
+        self.free_count += 1;
+        self.active -= 1;
+    }
+
+    /// Compute ceiling-rounded milliseconds until the nearest active deadline.
+    /// Returns `None` if zero deadlines are armed (caller waits indefinitely with `-1`).
+    fn next_timeout_ms(&self) -> Option<i32> {
+        if self.active_deadlines == 0 {
+            return None;
+        }
+        let now_ns = self.ready.now_ns();
+        let mut min_dl = u64::MAX;
+        for &dl in &self.deadlines_ns {
+            if dl != 0 && dl < min_dl {
+                min_dl = dl;
+            }
+        }
+        if min_dl == u64::MAX {
+            return None;
+        }
+        if min_dl <= now_ns {
+            return Some(0);
+        }
+        // Ceiling division avoids truncating sub-ms remainders to 0 ms (final-ms spin).
+        let delta_ns = min_dl - now_ns;
+        let ms = delta_ns.saturating_add(999_999) / 1_000_000;
+        let bounded = if ms > i32::MAX as u64 {
+            i32::MAX
+        } else {
+            ms as i32
+        };
+        Some(bounded)
     }
 
     /// Poll all currently ready tasks and expired deadlines once. Returns number of polls executed.
     pub fn poll_ready_once(&mut self) -> usize {
-        self.ready.snapshot(&mut self.scratch_words);
-        let now_ns = self.ready.now_ns();
-        let expired = scan_expired_deadlines(&self.deadlines_ns, now_ns, &mut self.scratch_words);
-        if expired > 0 {
-            for (ready_w, &w) in self.ready.words.iter().zip(self.scratch_words.iter()) {
-                if w != 0 {
-                    ready_w.fetch_or(w, Ordering::Release);
-                }
-            }
-        }
-        let mut polled = 0usize;
-        let max_iter = self.active.max(1);
-        let n_words = self.scratch_words.len().max(1);
-        for _ in 0..max_iter {
-            let Some(slot) = next_ready_slot(&self.scratch_words, self.cursor_word) else {
-                break;
-            };
-            let wi = slot >> 6;
-            if let Some(sw) = self.scratch_words.get_mut(wi) {
-                *sw &= !(1u64 << (slot & 63));
-            }
-            self.ready.clear_ready(slot);
-            self.cursor_word = wi.saturating_add(1) % n_words;
+        let (_guard, tok_cell) = ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN);
+        self.poll_ready_inner(Some(&tok_cell))
+    }
 
-            let maybe_fut = self.slots.get_mut(slot).and_then(|s| s.take());
-            if let (Some(mut fut), Some(waker)) = (maybe_fut, self.wakers.get(slot)) {
-                let mut cx = Context::from_waker(waker);
-                self.total_polls = self.total_polls.saturating_add(1);
-                polled = polled.saturating_add(1);
-                match fut.as_mut().poll(&mut cx) {
-                    Poll::Ready(()) => {
-                        if let Some(dl) = self.deadlines_ns.get_mut(slot) {
-                            *dl = 0;
+    fn poll_ready_inner(&mut self, tok_cell: Option<&Cell<u64>>) -> usize {
+        let n_words = self.ready.words.len();
+        if n_words == 0 {
+            return 0;
+        }
+
+        let has_deadlines = self.active_deadlines > 0;
+        let mut expired_count = 0usize;
+        if has_deadlines {
+            self.scratch_words.fill(0);
+            let now_ns = self.ready.now_ns();
+            expired_count =
+                scan_expired_deadlines(&self.deadlines_ns, now_ns, &mut self.scratch_words);
+        }
+
+        let mut polled = 0usize;
+        let start = self.cursor_word % n_words;
+        for step in 0..n_words {
+            let wi = (start + step) % n_words;
+            let mut w = self.ready.words[wi].swap(0, Ordering::AcqRel);
+            if has_deadlines && expired_count > 0 {
+                let mut exp_w = self.scratch_words[wi];
+                if exp_w != 0 {
+                    w |= exp_w;
+                    while exp_w != 0 {
+                        let bit = exp_w.trailing_zeros() as usize;
+                        exp_w &= exp_w - 1;
+                        let slot = (wi << 6) | bit;
+                        if slot < self.cap && self.deadlines_ns[slot] != 0 {
+                            self.deadlines_ns[slot] = 0;
+                            self.active_deadlines = self.active_deadlines.saturating_sub(1);
                         }
-                        self.active = self.active.saturating_sub(1);
                     }
-                    Poll::Pending => {
-                        if let Some(slot_ref) = self.slots.get_mut(slot) {
-                            *slot_ref = Some(fut);
+                }
+            }
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let slot = (wi << 6) | bit;
+                if slot >= self.cap || !self.in_use[slot] {
+                    continue;
+                }
+                let maybe_fut = self.slots[slot].take();
+                if let Some(mut fut) = maybe_fut {
+                    let _tok_guard = tok_cell.map(|c| {
+                        TokenGuard::push(c, encode_token(self.slot_epoll_gens[slot], slot))
+                    });
+                    let mut cx = Context::from_waker(&self.wakers[slot]);
+                    self.total_polls = self.total_polls.saturating_add(1);
+                    polled = polled.saturating_add(1);
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(()) => {
+                            self.free_slot(slot);
+                        }
+                        Poll::Pending => {
+                            self.slots[slot] = Some(fut);
                         }
                     }
                 }
             }
         }
+        self.cursor_word = (start + 1) % n_words;
         polled
+    }
+
+    /// Park in `epoll_wait` using the Dekker `SeqCst` handshake until ready, woken, or deadline due.
+    fn park_once<F>(&mut self, mut has_external_work: F)
+    where
+        F: FnMut() -> bool,
+    {
+        self.ready.parked.store(true, Ordering::SeqCst);
+        let due_now = self.active_deadlines > 0 && self.next_timeout_ms() == Some(0);
+        if due_now
+            || has_external_work()
+            || self.ready.root_ready.load(Ordering::SeqCst)
+            || self.ready.any_ready_seqcst()
+        {
+            self.ready.parked.store(false, Ordering::Release);
+            return;
+        }
+
+        let timeout_ms = self.next_timeout_ms().unwrap_or(-1);
+        self.epoll_wait_count = self.epoll_wait_count.saturating_add(1);
+        let n = self
+            .ready
+            .epoll
+            .wait(&mut self.event_buf, timeout_ms)
+            .unwrap_or(0);
+        self.ready.parked.store(false, Ordering::SeqCst);
+
+        let mut saw_wake = false;
+        let mut saw_root = false;
+        let mut dispatched = 0usize;
+        for i in 0..n {
+            // Read packed EpollEvent fields by value copy (never by reference).
+            let ev = self.event_buf[i];
+            let tok = ev.u64_data;
+            let _events = ev.events;
+            if tok == WAKE_TOKEN {
+                saw_wake = true;
+            } else if tok == ROOT_TOKEN {
+                saw_root = true;
+                self.ready.root_ready.store(true, Ordering::Release);
+            } else {
+                let slot = (tok & 0xFFFF_FFFF) as usize;
+                let gen = (tok >> 32) as u32;
+                if slot < self.cap && self.in_use[slot] && self.slot_epoll_gens[slot] == gen {
+                    self.ready.mark_ready_local(slot);
+                    dispatched += 1;
+                } else {
+                    self.stale_events_dropped = self.stale_events_dropped.saturating_add(1);
+                }
+            }
+        }
+        if saw_wake {
+            let _ = self.ready.wake_fd.drain();
+            self.ready.wake_signaled.store(false, Ordering::SeqCst);
+        }
+        if !saw_wake && !saw_root && dispatched == 0 && !has_external_work() {
+            let deadline_due = self.active_deadlines > 0 && self.next_timeout_ms() == Some(0);
+            if !deadline_due {
+                self.idle_busy_polls = self.idle_busy_polls.saturating_add(1);
+            }
+        }
+    }
+
+    /// Drive one worker shard loop (used by `ShardedExecutor`).
+    pub(crate) fn drive_shard<D, W>(&mut self, mut drain_inbox: D, mut has_external: W)
+    where
+        D: FnMut(&mut Executor) -> bool,
+        W: FnMut() -> bool,
+    {
+        let (_guard, tok_cell) = ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN);
+        loop {
+            let can_exit = drain_inbox(self);
+            if can_exit && self.active == 0 {
+                break;
+            }
+            let polled = self.poll_ready_inner(Some(&tok_cell));
+            if polled == 0 {
+                let can_exit2 = drain_inbox(self);
+                if can_exit2 && self.active == 0 {
+                    break;
+                }
+                if !self.ready.any_ready_seqcst() {
+                    self.park_once(|| has_external());
+                }
+            }
+        }
     }
 
     /// Drive all spawned tasks until `active_tasks() == 0`.
     pub fn run_until_idle(&mut self) {
-        if let Ok(mut g) = self.ready.park_thread.lock() {
-            *g = Some(thread::current());
-        }
+        let (_guard, tok_cell) = ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN);
         while self.active > 0 {
-            let polled = self.poll_ready_once();
+            let polled = self.poll_ready_inner(Some(&tok_cell));
             if polled == 0 && self.active > 0 {
-                thread::park_timeout(Duration::from_millis(1));
+                self.park_once(|| false);
             }
-        }
-        if let Ok(mut g) = self.ready.park_thread.lock() {
-            *g = None;
         }
     }
 
@@ -323,45 +738,25 @@ impl Executor {
         F: Future<Output = T>,
     {
         let mut pinned = Box::pin(fut);
-        let root_ready = Arc::new(AtomicBool::new(true));
-        struct RootWake {
-            flag: Arc<AtomicBool>,
-            thread: Thread,
-        }
-        impl Wake for RootWake {
-            fn wake(self: Arc<Self>) {
-                self.flag.store(true, Ordering::Release);
-                self.thread.unpark();
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.flag.store(true, Ordering::Release);
-                self.thread.unpark();
-            }
-        }
-        let waker = Waker::from(Arc::new(RootWake {
-            flag: Arc::clone(&root_ready),
-            thread: thread::current(),
+        self.ready.root_ready.store(true, Ordering::Release);
+        let root_waker = Waker::from(Arc::new(RootWake {
+            ready: Arc::clone(&self.ready),
         }));
-        if let Ok(mut g) = self.ready.park_thread.lock() {
-            *g = Some(thread::current());
-        }
-        let out = loop {
-            if root_ready.swap(false, Ordering::AcqRel) {
-                let mut cx = Context::from_waker(&waker);
-                self.total_polls += 1;
+        let (_guard, tok_cell) = ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN);
+        loop {
+            if self.ready.root_ready.swap(false, Ordering::AcqRel) {
+                tok_cell.set(ROOT_TOKEN);
+                let mut cx = Context::from_waker(&root_waker);
+                self.total_polls = self.total_polls.saturating_add(1);
                 if let Poll::Ready(val) = pinned.as_mut().poll(&mut cx) {
-                    break val;
+                    return val;
                 }
             }
-            let polled = self.poll_ready_once();
-            if polled == 0 && !root_ready.load(Ordering::Acquire) {
-                thread::park_timeout(Duration::from_millis(1));
+            let polled = self.poll_ready_inner(Some(&tok_cell));
+            if polled == 0 && !self.ready.root_ready.load(Ordering::Acquire) {
+                self.park_once(|| false);
             }
-        };
-        if let Ok(mut g) = self.ready.park_thread.lock() {
-            *g = None;
         }
-        out
     }
 }
 
