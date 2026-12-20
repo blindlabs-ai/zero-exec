@@ -1,0 +1,9 @@
+# Copyright 2026 BlindLabs
+[package]
+name = "exec_core"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+name = "exec_core"
+path = "src/lib.rt"

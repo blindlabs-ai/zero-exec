@@ -1,0 +1,231 @@
+#![dialect(Rust)]
+// Copyright 2026 BlindLabs
+//! Pure 1-line-diff Rattle/Rust core of `zero-exec`:
+//! - O(1) intrusive free-list task slab (`free_count + active == capacity`)
+//! - ABA-safe non-zero generation counter (`next_gen(g) != 0`)
+//! - Coalesced 64-bit ready-bitmask popcount, churn, and branchless deadline-wheel scan
+//!
+//! Compiles natively under Rattle (`proved = True`) and cross-compiles with
+//! 1-line strip (`#![dialect(Rust)]`) to `aarch64-apple-darwin`,
+//! `aarch64-unknown-linux-musl`, `wasm32-unknown-unknown`, and `x86_64-unknown-linux-musl`.
+
+pub const FREE_SENTINEL: usize = usize::MAX;
+
+/// Advance a generation tag while guaranteeing `0` is never emitted (ABA guard).
+#[inline]
+pub fn next_gen(g: u32) -> u32 {
+    let n = g.wrapping_add(1);
+    if n == 0 {
+        1
+    } else {
+        n
+    }
+}
+
+/// Pack `(gen, slot)` into a 64-bit epoll/kqueue/waker token.
+#[inline]
+pub fn encode_token(gen_id: u32, slot: usize) -> u64 {
+    ((gen_id as u64) << 32) | ((slot as u32) as u64)
+}
+
+/// Unpack `(gen, slot)` from a 64-bit token.
+#[inline]
+pub fn decode_token(tok: u64) -> (u32, usize) {
+    ((tok >> 32) as u32, (tok as u32) as usize)
+}
+
+/// O(1) intrusive free-list slot descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskSlot {
+    pub occupied: bool,
+    pub generation: u32,
+    pub next_free: usize,
+}
+
+/// O(1) intrusive free-list task slab preserving `free_count + active == capacity`.
+pub struct SlabScheduler {
+    slots: Vec<TaskSlot>,
+    free_head: usize,
+    active: usize,
+    free_count: usize,
+}
+
+impl SlabScheduler {
+    pub fn with_capacity(cap: usize) -> Self {
+        let mut slots = Vec::with_capacity(cap);
+        let mut i = 0usize;
+        while i < cap {
+            let next = if i + 1 < cap { i + 1 } else { FREE_SENTINEL };
+            slots.push(TaskSlot {
+                occupied: false,
+                generation: 1,
+                next_free: next,
+            });
+            i += 1;
+        }
+        let free_head = if cap > 0 { 0 } else { FREE_SENTINEL };
+        Self {
+            slots,
+            free_head,
+            active: 0,
+            free_count: cap,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    pub fn free_count(&self) -> usize {
+        self.free_count
+    }
+
+    /// Allocate a slot in O(1) and return its ABA-tagged `(slot_idx, generation)`.
+    pub fn alloc(&mut self) -> Option<(usize, u32)> {
+        if self.free_head == FREE_SENTINEL {
+            return None;
+        }
+        let idx = self.free_head;
+        let next = self.slots[idx].next_free;
+        self.free_head = next;
+        self.slots[idx].occupied = true;
+        self.slots[idx].next_free = FREE_SENTINEL;
+        self.active += 1;
+        self.free_count -= 1;
+        Some((idx, self.slots[idx].generation))
+    }
+
+    /// Free a slot in O(1) if the generation matches, bumping generation against ABA reuse.
+    pub fn free(&mut self, idx: usize, expected_gen: u32) -> bool {
+        if idx >= self.slots.len() {
+            return false;
+        }
+        if !self.slots[idx].occupied || self.slots[idx].generation != expected_gen {
+            return false;
+        }
+        self.slots[idx].occupied = false;
+        self.slots[idx].generation = next_gen(self.slots[idx].generation);
+        self.slots[idx].next_free = self.free_head;
+        self.free_head = idx;
+        self.active -= 1;
+        self.free_count += 1;
+        true
+    }
+}
+
+/// Count total ready tasks across a 64-bit ready-bitmask word slice.
+#[inline]
+pub fn count_ready_tasks(words: &[u64]) -> u64 {
+    let mut total = 0u64;
+    let mut i = 0usize;
+    while i < words.len() {
+        total = total.wrapping_add(words[i].count_ones() as u64);
+        i += 1;
+    }
+    total
+}
+
+/// Bitwise-XOR popcount churn between two ready-bitmask snapshots.
+pub fn ready_mask_churn_u64(prev: &[u64], curr: &[u64]) -> u64 {
+    let n = if prev.len() < curr.len() {
+        prev.len()
+    } else {
+        curr.len()
+    };
+    let mut acc = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        acc = acc.wrapping_add((prev[i] ^ curr[i]).count_ones() as u64);
+        i += 1;
+    }
+    acc
+}
+
+/// Branchless 64-slot chunked deadline-wheel scan.
+pub fn scan_expired_deadlines(
+    deadlines_ns: &[u64],
+    now_ns: u64,
+    out_ready_mask: &mut [u64],
+) -> usize {
+    let mut fired = 0usize;
+    let full_words = deadlines_ns.len() / 64;
+    let words = if full_words < out_ready_mask.len() {
+        full_words
+    } else {
+        out_ready_mask.len()
+    };
+    let mut wi = 0usize;
+    while wi < words {
+        let base_off = wi * 64;
+        let mut w0 = 0u64;
+        let mut w1 = 0u64;
+        let mut w2 = 0u64;
+        let mut w3 = 0u64;
+        let mut g = 0usize;
+        while g < 16 {
+            let b = g << 2;
+            let d0 = deadlines_ns[base_off + b];
+            let d1 = deadlines_ns[base_off + b + 1];
+            let d2 = deadlines_ns[base_off + b + 2];
+            let d3 = deadlines_ns[base_off + b + 3];
+            w0 |= (((d0 != 0) & (d0 <= now_ns)) as u64) << b;
+            w1 |= (((d1 != 0) & (d1 <= now_ns)) as u64) << (b + 1);
+            w2 |= (((d2 != 0) & (d2 <= now_ns)) as u64) << (b + 2);
+            w3 |= (((d3 != 0) & (d3 <= now_ns)) as u64) << (b + 3);
+            g += 1;
+        }
+        let exp_word = (w0 | w1) | (w2 | w3);
+        let old = out_ready_mask[wi];
+        let newly = exp_word & !old;
+        out_ready_mask[wi] = old | exp_word;
+        fired = fired.saturating_add(newly.count_ones() as usize);
+        wi += 1;
+    }
+    fired
+}
+
+/// Integer dot-product batch priority scoring (`sum_i w[i] * age[i]`).
+pub fn score_task_priorities_i32(weights: &[i32], ages: &[i32]) -> i64 {
+    let n = if weights.len() < ages.len() {
+        weights.len()
+    } else {
+        ages.len()
+    };
+    let mut acc = 0i64;
+    let mut i = 0usize;
+    while i < n {
+        acc = acc.wrapping_add((weights[i] as i64).wrapping_mul(ages[i] as i64));
+        i += 1;
+    }
+    acc
+}
+
+/// Find the lowest set bit index across a bitmask word slice starting from `word_start`.
+pub fn next_ready_slot(words: &[u64], word_start: usize) -> Option<usize> {
+    let n = words.len();
+    if n == 0 {
+        return None;
+    }
+    let start = word_start % n;
+    let mut i = start;
+    while i < n {
+        if words[i] != 0 {
+            let bit = words[i].trailing_zeros() as usize;
+            return Some(i.saturating_mul(64).saturating_add(bit));
+        }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < start {
+        if words[j] != 0 {
+            let bit = words[j].trailing_zeros() as usize;
+            return Some(j.saturating_mul(64).saturating_add(bit));
+        }
+        j += 1;
+    }
+    None
+}

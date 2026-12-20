@@ -23,7 +23,8 @@ pub mod sharded;
 pub mod simd_sched;
 mod sys_epoll;
 
-pub use executor::{block_on, yield_now, Executor, JoinHandle, YieldNow};
+pub use exec_core;
+pub use executor::{block_on, sleep, yield_now, Executor, JoinHandle, Sleep, YieldNow};
 pub use net::{AsyncTcpListener, AsyncTcpStream};
 pub use sharded::{ShardHandle, ShardedExecutor};
 pub use simd_sched::{
