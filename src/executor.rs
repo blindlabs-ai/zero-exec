@@ -9,8 +9,11 @@
 use crate::simd_sched::{count_ready_tasks, scan_expired_deadlines};
 use crate::sys_epoll::{EpollEvent, EpollFd, EventFd, EPOLLIN};
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
@@ -43,10 +46,14 @@ fn encode_token(gen: u32, slot: usize) -> u64 {
     ((gen as u64) << 32) | (slot as u64)
 }
 
+type TimerHeap = Rc<RefCell<BinaryHeap<Reverse<(u64, u64)>>>>;
+
 #[derive(Clone)]
 struct ActiveReactor {
     epoll: Arc<EpollFd>,
     token: std::rc::Rc<Cell<u64>>,
+    timers: TimerHeap,
+    epoch: Instant,
 }
 
 thread_local! {
@@ -60,16 +67,39 @@ pub(crate) fn current_reactor() -> Option<(Arc<EpollFd>, u64)> {
     })
 }
 
+pub(crate) fn arm_current_timer(deadline: Instant) -> bool {
+    CURRENT_REACTOR.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(r) = borrow.as_ref() else {
+            return false;
+        };
+        let now = Instant::now();
+        let rem = deadline.saturating_duration_since(now);
+        let now_ns = r.epoch.elapsed().as_nanos() as u64;
+        let dl_ns = now_ns.saturating_add(rem.as_nanos() as u64);
+        let dl_ns = if dl_ns == 0 { 1 } else { dl_ns };
+        r.timers.borrow_mut().push(Reverse((dl_ns, r.token.get())));
+        true
+    })
+}
+
 struct ReactorGuard {
     prev: Option<ActiveReactor>,
 }
 
 impl ReactorGuard {
-    fn enter(epoll: &Arc<EpollFd>, initial_token: u64) -> (Self, std::rc::Rc<Cell<u64>>) {
+    fn enter(
+        epoll: &Arc<EpollFd>,
+        initial_token: u64,
+        timers: &TimerHeap,
+        epoch: Instant,
+    ) -> (Self, std::rc::Rc<Cell<u64>>) {
         let tok = std::rc::Rc::new(Cell::new(initial_token));
         let active = ActiveReactor {
             epoll: Arc::clone(epoll),
             token: std::rc::Rc::clone(&tok),
+            timers: std::rc::Rc::clone(timers),
+            epoch,
         };
         let prev = CURRENT_REACTOR.with(|cell| cell.borrow_mut().replace(active));
         (Self { prev }, tok)
@@ -300,6 +330,34 @@ pub fn yield_now() -> YieldNow {
     YieldNow { yielded: false }
 }
 
+/// Reactor-backed async sleep future (zero spinning; wakes via `epoll_wait` timeout).
+pub struct Sleep {
+    deadline: Instant,
+    armed: bool,
+}
+
+impl Future for Sleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        if Instant::now() >= self.deadline {
+            return Poll::Ready(());
+        }
+        if !self.armed {
+            let _ = arm_current_timer(self.deadline);
+            self.armed = true;
+        }
+        Poll::Pending
+    }
+}
+
+pub fn sleep(dur: Duration) -> Sleep {
+    Sleep {
+        deadline: Instant::now() + dur,
+        armed: false,
+    }
+}
+
 /// Bitmask-indexed, `epoll`-backed, O(1) free-list slab single-owner Futures executor.
 pub struct Executor {
     cap: usize,
@@ -315,6 +373,7 @@ pub struct Executor {
     slot_epoll_gens: Vec<u32>,
     deadlines_ns: Vec<u64>,
     active_deadlines: usize,
+    timer_heap: TimerHeap,
     scratch_words: Vec<u64>,
     event_buf: Vec<EpollEvent>,
     active: usize,
@@ -371,6 +430,7 @@ impl Executor {
             slot_epoll_gens: vec![1u32; cap],
             deadlines_ns: vec![0u64; cap],
             active_deadlines: 0,
+            timer_heap: Rc::new(RefCell::new(BinaryHeap::new())),
             scratch_words: vec![0u64; num_words],
             event_buf: vec![EpollEvent::default(); EPOLL_BATCH],
             active: 0,
@@ -534,17 +594,83 @@ impl Executor {
         self.active -= 1;
     }
 
-    /// Compute ceiling-rounded milliseconds until the nearest active deadline.
-    /// Returns `None` if zero deadlines are armed (caller waits indefinitely with `-1`).
+    #[inline]
+    fn is_live_timer_token(&self, tok: u64) -> bool {
+        if tok == ROOT_TOKEN {
+            return true;
+        }
+        if tok == WAKE_TOKEN {
+            return false;
+        }
+        let slot = (tok & 0xFFFF_FFFF) as usize;
+        let gen = (tok >> 32) as u32;
+        slot < self.cap && self.in_use[slot] && self.slot_epoll_gens[slot] == gen
+    }
+
+    fn drain_expired_timers(&mut self, now_ns: u64) {
+        let mut heap = self.timer_heap.borrow_mut();
+        while let Some(&Reverse((dl, tok))) = heap.peek() {
+            if dl > now_ns {
+                break;
+            }
+            heap.pop();
+            if tok == ROOT_TOKEN {
+                self.ready.root_ready.store(true, Ordering::Release);
+            } else if tok != WAKE_TOKEN {
+                let slot = (tok & 0xFFFF_FFFF) as usize;
+                let gen = (tok >> 32) as u32;
+                if slot < self.cap && self.in_use[slot] && self.slot_epoll_gens[slot] == gen {
+                    self.ready.mark_ready_local(slot);
+                }
+            }
+        }
+        // Keep the heap bounded even if high-churn keep-alive sockets re-arm timers often.
+        if heap.len() > self.cap.saturating_mul(4).saturating_add(256) {
+            let cap = self.cap;
+            let in_use = &self.in_use;
+            let gens = &self.slot_epoll_gens;
+            heap.retain(|&Reverse((_, tok))| {
+                if tok == ROOT_TOKEN {
+                    true
+                } else if tok == WAKE_TOKEN {
+                    false
+                } else {
+                    let slot = (tok & 0xFFFF_FFFF) as usize;
+                    let gen = (tok >> 32) as u32;
+                    slot < cap && in_use[slot] && gens[slot] == gen
+                }
+            });
+        }
+    }
+
+    /// Compute ceiling-rounded milliseconds until the nearest active deadline or timer.
+    /// Returns `None` if zero deadlines/timers are armed (caller waits indefinitely with `-1`).
     fn next_timeout_ms(&self) -> Option<i32> {
-        if self.active_deadlines == 0 {
+        let has_dl = self.active_deadlines > 0;
+        let has_timers = !self.timer_heap.borrow().is_empty();
+        if !has_dl && !has_timers {
             return None;
         }
         let now_ns = self.ready.now_ns();
         let mut min_dl = u64::MAX;
-        for &dl in &self.deadlines_ns {
-            if dl != 0 && dl < min_dl {
-                min_dl = dl;
+        if has_dl {
+            for &dl in &self.deadlines_ns {
+                if dl != 0 && dl < min_dl {
+                    min_dl = dl;
+                }
+            }
+        }
+        if has_timers {
+            let mut heap = self.timer_heap.borrow_mut();
+            while let Some(&Reverse((dl, tok))) = heap.peek() {
+                if !self.is_live_timer_token(tok) {
+                    heap.pop();
+                    continue;
+                }
+                if dl < min_dl {
+                    min_dl = dl;
+                }
+                break;
             }
         }
         if min_dl == u64::MAX {
@@ -566,7 +692,8 @@ impl Executor {
 
     /// Poll all currently ready tasks and expired deadlines once. Returns number of polls executed.
     pub fn poll_ready_once(&mut self) -> usize {
-        let (_guard, tok_cell) = ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN);
+        let (_guard, tok_cell) =
+            ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN, &self.timer_heap, self.ready.epoch);
         self.poll_ready_inner(Some(&tok_cell))
     }
 
@@ -577,18 +704,28 @@ impl Executor {
         }
 
         let has_deadlines = self.active_deadlines > 0;
+        let has_timers = !self.timer_heap.borrow().is_empty();
         let mut expired_count = 0usize;
-        if has_deadlines {
-            self.scratch_words.fill(0);
+        if has_deadlines || has_timers {
             let now_ns = self.ready.now_ns();
-            expired_count =
-                scan_expired_deadlines(&self.deadlines_ns, now_ns, &mut self.scratch_words);
+            if has_timers {
+                self.drain_expired_timers(now_ns);
+            }
+            if has_deadlines {
+                self.scratch_words.fill(0);
+                expired_count =
+                    scan_expired_deadlines(&self.deadlines_ns, now_ns, &mut self.scratch_words);
+            }
         }
 
         let mut polled = 0usize;
-        let start = self.cursor_word % n_words;
-        for step in 0..n_words {
-            let wi = (start + step) % n_words;
+        let start = if self.cursor_word < n_words {
+            self.cursor_word
+        } else {
+            0
+        };
+        let mut wi = start;
+        for _ in 0..n_words {
             let mut w = self.ready.words[wi].swap(0, Ordering::AcqRel);
             if has_deadlines && expired_count > 0 {
                 let mut exp_w = self.scratch_words[wi];
@@ -630,8 +767,13 @@ impl Executor {
                     }
                 }
             }
+            wi += 1;
+            if wi == n_words {
+                wi = 0;
+            }
         }
-        self.cursor_word = (start + 1) % n_words;
+        let next = start + 1;
+        self.cursor_word = if next == n_words { 0 } else { next };
         polled
     }
 
@@ -641,7 +783,7 @@ impl Executor {
         F: FnMut() -> bool,
     {
         self.ready.parked.store(true, Ordering::SeqCst);
-        let due_now = self.active_deadlines > 0 && self.next_timeout_ms() == Some(0);
+        let due_now = self.next_timeout_ms() == Some(0);
         if due_now
             || has_external_work()
             || self.ready.root_ready.load(Ordering::SeqCst)
@@ -689,9 +831,37 @@ impl Executor {
             self.ready.wake_signaled.store(false, Ordering::SeqCst);
         }
         if !saw_wake && !saw_root && dispatched == 0 && !has_external_work() {
-            let deadline_due = self.active_deadlines > 0 && self.next_timeout_ms() == Some(0);
+            let deadline_due = self.next_timeout_ms() == Some(0);
             if !deadline_due {
                 self.idle_busy_polls = self.idle_busy_polls.saturating_add(1);
+            }
+        }
+    }
+
+    /// Drive a root-accept/reactor loop inside the active `ReactorGuard`, parking in
+    /// `epoll_wait` whenever `on_tick` returns `false` and no tasks or timers are ready.
+    ///
+    /// `on_tick` runs whenever the reactor starts, when `ROOT_TOKEN` fires (e.g., an armed
+    /// `AsyncTcpListener`), or when the previous `on_tick` returned `true` (more batch work).
+    pub fn run_reactor_loop<F>(&mut self, mut on_tick: F)
+    where
+        F: FnMut(&mut Executor) -> bool,
+    {
+        let (_guard, tok_cell) =
+            ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN, &self.timer_heap, self.ready.epoch);
+        self.ready.root_ready.store(true, Ordering::Release);
+        loop {
+            let mut need_more_tick = false;
+            if self.ready.root_ready.swap(false, Ordering::AcqRel) {
+                tok_cell.set(ROOT_TOKEN);
+                need_more_tick = on_tick(self);
+                if need_more_tick {
+                    self.ready.root_ready.store(true, Ordering::Release);
+                }
+            }
+            let polled = self.poll_ready_inner(Some(&tok_cell));
+            if !need_more_tick && polled == 0 && !self.ready.root_ready.load(Ordering::Acquire) {
+                self.park_once(|| false);
             }
         }
     }
@@ -702,7 +872,8 @@ impl Executor {
         D: FnMut(&mut Executor) -> bool,
         W: FnMut() -> bool,
     {
-        let (_guard, tok_cell) = ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN);
+        let (_guard, tok_cell) =
+            ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN, &self.timer_heap, self.ready.epoch);
         loop {
             let can_exit = drain_inbox(self);
             if can_exit && self.active == 0 {
@@ -723,7 +894,8 @@ impl Executor {
 
     /// Drive all spawned tasks until `active_tasks() == 0`.
     pub fn run_until_idle(&mut self) {
-        let (_guard, tok_cell) = ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN);
+        let (_guard, tok_cell) =
+            ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN, &self.timer_heap, self.ready.epoch);
         while self.active > 0 {
             let polled = self.poll_ready_inner(Some(&tok_cell));
             if polled == 0 && self.active > 0 {
@@ -742,7 +914,8 @@ impl Executor {
         let root_waker = Waker::from(Arc::new(RootWake {
             ready: Arc::clone(&self.ready),
         }));
-        let (_guard, tok_cell) = ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN);
+        let (_guard, tok_cell) =
+            ReactorGuard::enter(&self.ready.epoll, ROOT_TOKEN, &self.timer_heap, self.ready.epoch);
         loop {
             if self.ready.root_ready.swap(false, Ordering::AcqRel) {
                 tok_cell.set(ROOT_TOKEN);

@@ -1,17 +1,47 @@
 # `zero-exec`
 
-Zero-dependency, `#![forbid(unsafe_code)]` SIMD-accelerated sync/async `std::future::Future` executor for Rust, designed for Cargo-free compilation with [`zero`](https://github.com/blindlabs-ai/zero) and formally verified in `--cubical --safe` Cubical Agda.
+Zero-dependency Linux `epoll`-backed, SIMD-accelerated sync/async `std::future::Future` executor for Rust, linked natively against the Rattle `.rt` [`exec_core`](../zero-exec-rattle/crates/exec_core) slab scheduler via [`zero`](https://github.com/blindlabs-ai/zero) and formally verified in `--cubical --safe` Cubical Agda.
+
+![zero-exec + Rattle exec_core self-optimization benchmarks](assets/zero_exec_rattle_bench.svg)
 
 ![zero-exec vs tokio 1.54.1 head-to-head benchmarks](assets/zero_exec_vs_tokio.svg)
 
 ## Why `zero-exec`?
 
-- **Zero external dependencies (`std` only, `#![forbid(unsafe_code)]`):** No `mio`, no `libc`, no proc-macro compile tax, and no `unsafe` waker vtables (`std::task::Wake` only).
+- **Zero external crates (`std` + local Rattle `exec_core`):** No `mio`, no `libc`, no proc-macro compile tax. `executor`, `net`, `simd_sched`, and `sharded` are `#![forbid(unsafe_code)]`; minimal Linux syscall bindings live exclusively in `sys_epoll.rs`.
+- **Native Rattle `.rt` Core Integration (`exec_core`):** Links `../zero-exec-rattle/crates/exec_core` (`src/lib.rt`, `#![dialect(Rust)]`), providing the O(1) intrusive free-list `SlabScheduler` (`free_count + active == capacity`), ABA-safe non-zero generation counters, and 64-bit token packing (`encode_token` / `decode_token`). Built natively with `zero build --release` (`zero_wrapped=2`); plain `cargo` stops on `#![dialect(Rust)]` because `.rt` syntax requires `zero`.
 - **O(1) 64-bit `AtomicU64` Ready Bitmask:** Concurrent `Wake::wake` calls on the same task slot coalesce into a single bit (`fetch_or`), eliminating linked-list queue allocations and lock contention.
-- **SIMD-Liftable Scheduler Kernels (`src/simd_sched.rs`):** Contiguous primitive-slice kernels (`count_ready_tasks`, `ready_mask_churn_u64`, `scan_expired_deadlines`, `score_task_priorities_i32`, `score_task_priorities_f32`) designed to be spliced into Z3-verified AVX2 ELF64 machine code automatically by `zero build --release`.
-- **Formally Verified in Cubical Agda (`agda/ZeroExecSimdOptimality.agda`):** Checked under `--cubical --safe` with zero axioms or postulates.
+- **SIMD-Liftable Scheduler Kernels (`src/simd_sched.rs`):** Contiguous primitive-slice kernels (`count_ready_tasks`, `ready_mask_churn_u64`, `scan_expired_deadlines`, `score_task_priorities_i32`, `score_task_priorities_f32`) compiled with native `-O3` AVX2/FMA lifting via `zero build --release`.
+- **Formally Verified in Cubical Agda (`agda/ZeroExecSimdOptimality.agda`, `agda/ZeroExecSlabReactor.agda`):** Checked under `--cubical --safe` with zero axioms or postulates.
 
-## Benchmarks (`zero-exec` vs `tokio 1.54.1`)
+## `zero --perf` Self-Optimization & Rattle `exec_core` Receipts
+
+`zero --perf src` flagged `[PERF-04 medium]` on `Executor::poll_ready_inner` (`src/executor.rs:L724`) for a runtime non-power-of-two `% n_words` inside the word-scan loop. Replacing the loop modulo and cursor advance with an invariant-preserving increment-and-reset (`wi += 1; if wi == n_words { wi = 0; }`) eliminated all hardware division instructions from the function:
+
+| Receipt | Before | After | Delta |
+|---|---:|---:|---:|
+| **`zero --perf` `perf_findings`** | `1` (`PERF-04 medium`) | **`0`** (`perf_high=0`) | **`-1` (clean)** |
+| **`objdump` `div`/`idiv` in `poll_ready_inner`** | `4` (`div r15` / `div r15d`) | **`0`** | **`-4` (100% gone)** |
+| **`poll_ready_inner` code size / insns / `jcc`** | `4,672 B` / `1,021` / `92` | **`4,592 B` / `997` / `90`** | **`-80 B` / `-24` / `-2`** |
+| **Stripped bench binary (`zero build --release`)** | `514,416 B` | **`514,288 B`** (`502 KB`) | **`-128 B`** |
+| **`zero build --release` linkage** | `crates=2 zero_wrapped=2` | **`crates=2 zero_wrapped=2`** | `exec_core` `.rt` linked |
+| **`zero test --release`** | `16/16` passed | **`16/16` passed** | `1` unit + `11` + `4` |
+
+Measured on x86-64 Linux with `zero build --release` (`5`-round medians repeated `5x` paired under shared host load avg `~53`; `poll_ready_inner` executes `AtomicU64::swap(0, AcqRel)` per word, so atomic `xchg` dominates steady-state word polling):
+
+| Workload (`zero` CLI, release `-O3`, `target_cpu=native`) | Before (`min` / `med`) | After (`min` / `med`) | Notes |
+|---|---:|---:|---|
+| **`poll_ready_inner` (`n_words=199`, `20K` calls)** | `18.729` / `22.824 ms` | **`16.749` / `18.148 ms`** | `3.98M` word polls (`1.12x` min, `xchg`-bound) |
+| **`exec_core::SlabScheduler` (`2.05M` ops)** | `7.971` / `21.313 ms` | **`7.965` / `11.554 ms`** | Rattle `.rt` (`257M` alloc+free ops/s peak) |
+| **`score_task_priorities_f32` (`4,096 x 10K`)** | `3.271` / `6.575 ms` | **`2.253` / `3.115 ms`** | AVX2+FMA |
+| **`score_task_priorities_i32` (`4,096 x 10K`)** | `6.902` / `11.319 ms` | **`4.074` / `6.252 ms`** | AVX2 widening `vpmuldq` |
+| **`scan_expired_deadlines` (`4,096 x 10K`)** | `12.544` / `31.496 ms` | **`8.321` / `9.819 ms`** | 4-way branchless word compression |
+| **Spawn + 16 Yields + Join (`12.8K` tasks)** | `9.919` / `12.865 ms` | **`8.088` / `13.856 ms`** | `217,600` polls (`9.190 ms` quiet baseline) |
+| **Async TCP Echo (`1,000` RTTs, `epoll`)** | `41.115` / `44.733 ms` | **`29.459` / `43.431 ms`** | `EPOLLONESHOT`, `0 ms` idle CPU |
+
+> Note: `zero --perf` reports `safety_errors=16` on the isolated `sys_epoll.rs` Linux FFI module; all scheduler/reactor modules (`executor`, `net`, `simd_sched`, `sharded`) remain `#![forbid(unsafe_code)]`.
+
+## Historical Baseline (`zero-exec` vs `tokio 1.54.1`)
 
 Measured on the same x86-64 Linux host (`5`-round medians, release `-O3`; `zero-exec` built with `zero build --release`, `tokio 1.54.1` current-thread runtime with `features = ["rt", "net", "io-util", "time"]` built with `cargo build --release --offline`):
 

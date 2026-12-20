@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 624" width="920" height="624" role="img" aria-label="zero-exec + Rattle exec_core self-optimization benchmarks (perf_findings=0)">
+  <defs>
+    <style>
+      .bg { fill: #070b14; }
+      .card { fill: #0d1322; stroke: #1e293b; stroke-width: 1.5; }
+      .inner { fill: #090e1a; stroke: #162033; stroke-width: 1; }
+      .kicker { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; letter-spacing: 1.1px; }
+      .title { font: 700 20px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif; fill: #f8fafc; }
+      .stat { font: 700 22px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #10b981; }
+      .stat-cyan { font: 700 22px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #38bdf8; }
+      .lbl { font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #e2e8f0; }
+      .lbl-dim { font: 500 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; }
+      .val-win { font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #10b981; }
+      .val-cyan { font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #38bdf8; }
+      .val-dim { font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; }
+      .foot { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; }
+      .track { fill: #151e31; }
+      .bar-win { fill: #10b981; }
+      .bar-cyan { fill: #38bdf8; }
+      .bar-ref { fill: #f43f5e; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="920" height="624" rx="16"/>
+  <text x="28" y="34" class="kicker">ZERO-EXEC + RATTLE EXEC_CORE  |  PERF_FINDINGS=0  |  ZERO_WRAPPED=2  |  16/16 TESTS PASS</text>
+  <text x="28" y="60" class="title">zero-Guided Self-Optimization &amp; Rattle Native Core Benchmarks</text>
+
+  <!-- Card 1: zero perf & objdump div elimination -->
+  <g transform="translate(28, 82)">
+    <rect class="card" width="420" height="154" rx="12"/>
+    <text x="20" y="30" class="kicker">ZERO --PERF + POLL_READY_INNER DIVS</text>
+    <text x="400" y="32" text-anchor="end" class="stat">0 div</text>
+    <rect class="inner" x="16" y="44" width="388" height="78" rx="8"/>
+    <text x="30" y="72" class="lbl">after</text>
+    <rect class="track" x="128" y="60" width="184" height="14" rx="7"/>
+    <text x="392" y="72" text-anchor="end" class="val-win">0 / 0</text>
+    <text x="30" y="104" class="lbl-dim">before</text>
+    <rect class="track" x="128" y="92" width="184" height="14" rx="7"/>
+    <rect class="bar-ref" x="128" y="92" width="184" height="14" rx="7"/>
+    <text x="392" y="104" text-anchor="end" class="val-dim">1 / 4</text>
+    <text x="20" y="142" class="foot">perf_findings / hw div+idiv  |  -80 B, -24 insns, -2 jcc</text>
+  </g>
+
+  <!-- Card 2: poll_ready_inner prime non-pow2 -->
+  <g transform="translate(472, 82)">
+    <rect class="card" width="420" height="154" rx="12"/>
+    <text x="20" y="30" class="kicker">POLL_READY_INNER (N_WORDS=199, 20K)</text>
+    <text x="400" y="32" text-anchor="end" class="stat-cyan">1.12x</text>
+    <rect class="inner" x="16" y="44" width="388" height="78" rx="8"/>
+    <text x="30" y="72" class="lbl">after</text>
+    <rect class="track" x="128" y="60" width="184" height="14" rx="7"/>
+    <rect class="bar-cyan" x="128" y="60" width="165" height="14" rx="7"/>
+    <text x="392" y="72" text-anchor="end" class="val-win">16.75 ms</text>
+    <text x="30" y="104" class="lbl-dim">before</text>
+    <rect class="track" x="128" y="92" width="184" height="14" rx="7"/>
+    <rect class="bar-ref" x="128" y="92" width="184" height="14" rx="7"/>
+    <text x="392" y="104" text-anchor="end" class="val-dim">18.73 ms</text>
+    <text x="20" y="142" class="foot">5x5 min (med: 18.15 vs 22.82 ms)  |  3.98M xchg polls</text>
+  </g>
+
+  <!-- Card 3: exec_core Rattle SlabScheduler -->
+  <g transform="translate(28, 254)">
+    <rect class="card" width="420" height="154" rx="12"/>
+    <text x="20" y="30" class="kicker">EXEC_CORE RATTLE SLAB (2.05M OPS)</text>
+    <text x="400" y="32" text-anchor="end" class="stat">257M/s</text>
+    <rect class="inner" x="16" y="44" width="388" height="78" rx="8"/>
+    <text x="30" y="72" class="lbl">5x5 min</text>
+    <rect class="track" x="128" y="60" width="184" height="14" rx="7"/>
+    <rect class="bar-win" x="128" y="60" width="127" height="14" rx="7"/>
+    <text x="392" y="72" text-anchor="end" class="val-win">7.97 ms</text>
+    <text x="30" y="104" class="lbl-dim">5x5 med</text>
+    <rect class="track" x="128" y="92" width="184" height="14" rx="7"/>
+    <rect class="bar-cyan" x="128" y="92" width="184" height="14" rx="7"/>
+    <text x="392" y="104" text-anchor="end" class="val-cyan">11.55 ms</text>
+    <text x="20" y="142" class="foot">Rattle .rt (lib.rt)  |  free + active == cap, ABA-guarded</text>
+  </g>
+
+  <!-- Card 4: SIMD Priority Scoring -->
+  <g transform="translate(472, 254)">
+    <rect class="card" width="420" height="154" rx="12"/>
+    <text x="20" y="30" class="kicker">SIMD PRIORITY SCORING (4096 x 10K)</text>
+    <text x="400" y="32" text-anchor="end" class="stat-cyan">3.12 ms</text>
+    <rect class="inner" x="16" y="44" width="388" height="78" rx="8"/>
+    <text x="30" y="72" class="lbl">f32 AVX2</text>
+    <rect class="track" x="128" y="60" width="184" height="14" rx="7"/>
+    <rect class="bar-win" x="128" y="60" width="92" height="14" rx="7"/>
+    <text x="392" y="72" text-anchor="end" class="val-win">3.12 ms</text>
+    <text x="30" y="104" class="lbl-dim">i32 AVX2</text>
+    <rect class="track" x="128" y="92" width="184" height="14" rx="7"/>
+    <rect class="bar-cyan" x="128" y="92" width="184" height="14" rx="7"/>
+    <text x="392" y="104" text-anchor="end" class="val-cyan">6.25 ms</text>
+    <text x="20" y="142" class="foot">5x5 med (min: 2.25 ms f32, 4.07 ms i32)  |  native -O3</text>
+  </g>
+
+  <!-- Card 5: 4-Way Branchless Deadline Scan -->
+  <g transform="translate(28, 426)">
+    <rect class="card" width="420" height="154" rx="12"/>
+    <text x="20" y="30" class="kicker">DEADLINE SCAN (4096 x 10K, 4-WAY)</text>
+    <text x="400" y="32" text-anchor="end" class="stat">8.32 ms</text>
+    <rect class="inner" x="16" y="44" width="388" height="78" rx="8"/>
+    <text x="30" y="72" class="lbl">5x5 min</text>
+    <rect class="track" x="128" y="60" width="184" height="14" rx="7"/>
+    <rect class="bar-win" x="128" y="60" width="156" height="14" rx="7"/>
+    <text x="392" y="72" text-anchor="end" class="val-win">8.32 ms</text>
+    <text x="30" y="104" class="lbl-dim">5x5 med</text>
+    <rect class="track" x="128" y="92" width="184" height="14" rx="7"/>
+    <rect class="bar-cyan" x="128" y="92" width="184" height="14" rx="7"/>
+    <text x="392" y="104" text-anchor="end" class="val-cyan">9.82 ms</text>
+    <text x="20" y="142" class="foot">Cubical Agda branchless word compression  |  zero build</text>
+  </g>
+
+  <!-- Card 6: Spawn+Yield+Join & epoll TCP Echo -->
+  <g transform="translate(472, 426)">
+    <rect class="card" width="420" height="154" rx="12"/>
+    <text x="20" y="30" class="kicker">EXECUTOR + EPOLL REACTOR (5X5 MED)</text>
+    <text x="400" y="32" text-anchor="end" class="stat-cyan">502 KB</text>
+    <rect class="inner" x="16" y="44" width="388" height="78" rx="8"/>
+    <text x="30" y="72" class="lbl">12.8K task</text>
+    <rect class="track" x="128" y="60" width="184" height="14" rx="7"/>
+    <rect class="bar-win" x="128" y="60" width="59" height="14" rx="7"/>
+    <text x="392" y="72" text-anchor="end" class="val-win">13.86 ms</text>
+    <text x="30" y="104" class="lbl-dim">1K TCP RTT</text>
+    <rect class="track" x="128" y="92" width="184" height="14" rx="7"/>
+    <rect class="bar-cyan" x="128" y="92" width="184" height="14" rx="7"/>
+    <text x="392" y="104" text-anchor="end" class="val-cyan">43.43 ms</text>
+    <text x="20" y="142" class="foot">min: 8.09 / 29.46 ms  |  EPOLLONESHOT, 0 ms idle CPU</text>
+  </g>
+
+  <text x="28" y="604" class="foot">x86-64 Linux, shared host (load avg ~53)  |  zero build --release (zero_wrapped=2, stripped bin 514,288 B, -128 B vs before)</text>
+</svg>
