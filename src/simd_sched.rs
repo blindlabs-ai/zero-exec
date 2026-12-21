@@ -7,23 +7,17 @@
 //! - 64-slot chunked deadline-wheel transport with zero bounds checks.
 
 /// Count total ready tasks across a 64-bit ready-bitmask word slice (`sum_i popcnt(words[i])`).
+/// Delegates directly to the vendored Rattle-verified `exec_core` (`.rt`) kernel by default.
 #[inline]
 pub fn count_ready_tasks(words: &[u64]) -> u64 {
-    let mut total = 0u64;
-    for &w in words {
-        total = total.wrapping_add(w.count_ones() as u64);
-    }
-    total
+    exec_core::count_ready_tasks(words)
 }
 
 /// Bitwise-XOR popcount kernel between two ready-bitmask snapshots (`sum_i popcnt(a[i] ^ b[i])`),
-/// measuring scheduler state churn between ticks; lifted by `zero` into `Direct4x32` popcnt.
+/// delegating directly to the vendored Rattle-verified `exec_core` (`.rt`) kernel.
+#[inline]
 pub fn ready_mask_churn_u64(prev: &[u64], curr: &[u64]) -> u64 {
-    let mut acc = 0u64;
-    for (&a, &b) in prev.iter().zip(curr.iter()) {
-        acc = acc.wrapping_add((a ^ b).count_ones() as u64);
-    }
-    acc
+    exec_core::ready_mask_churn_u64(prev, curr)
 }
 
 /// Branchless 64-slot chunked deadline-wheel scan (`thm-branchless-word-count-eq`):

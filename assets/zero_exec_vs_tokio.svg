@@ -21,7 +21,7 @@
   </defs>
 
   <rect class="bg" width="920" height="602" rx="16"/>
-  <text x="28" y="34" class="kicker">ZERO-EXEC VS TOKIO 1.54.1  |  6/6 WINS  |  5-ROUND MEDIAN  |  RELEASE -O3 (ZERO CLI)</text>
+  <text x="28" y="34" class="kicker">ZERO-EXEC (RATTLE EXEC_CORE.RT) VS TOKIO 1.54.1  |  6/6 WINS  |  0 DIV/IDIV  |  ZERO CLI</text>
   <text x="28" y="60" class="title">Zero-Dependency SIMD Futures Executor Benchmarks</text>
 
   <!-- Card 1: SIMD Priority Scoring -->
